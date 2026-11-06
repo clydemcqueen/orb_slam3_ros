@@ -1,8 +1,11 @@
 cmake_minimum_required(VERSION 3.12.2)
 project(orb_slam3_ros)
 
-# Hack: g2o crashes if CMAKE_BUILD_TYPE is Release, but not for Debug (slow) or RelWithDebInfo (fast)
+# Use RelWithDebInfo with -O3 -DNDEBUG so Eigen/g2o/ORB_SLAM3 get full Release optimization
+# while retaining debug symbols (g2o Release crashes were caused by mismatched flags/SSE, not -O3).
 set(CMAKE_BUILD_TYPE "RelWithDebInfo")
+set(CMAKE_C_FLAGS_RELWITHDEBINFO "-O3 -g -DNDEBUG" CACHE STRING "Flags used by the C compiler during RelWithDebInfo builds." FORCE)
+set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O3 -g -DNDEBUG" CACHE STRING "Flags used by the CXX compiler during RelWithDebInfo builds." FORCE)
 
 message(STATUS "${PROJECT_NAME} build type: " ${CMAKE_BUILD_TYPE})
 
@@ -80,6 +83,8 @@ target_include_directories(orb_slam3_ros_mono_imu
   ${ORB_SLAM3_SOURCE_DIR}/include
   ${ORB_SLAM3_SOURCE_DIR}/include/CameraModels
   ${Sophus_SOURCE_DIR}
+  ${orb_slam3_msgs_INCLUDE_DIRS}
+  ${std_srvs_INCLUDE_DIRS}
 )
 
 target_link_libraries(orb_slam3_ros_mono_imu
@@ -89,6 +94,8 @@ target_link_libraries(orb_slam3_ros_mono_imu
   rclcpp::rclcpp
   sensor_msgs::sensor_msgs_library
   ORB_SLAM3
+  ${orb_slam3_msgs_LIBRARIES}
+  ${std_srvs_LIBRARIES}
 )
 
 install(TARGETS ORB_SLAM3 g2o DBoW2 DESTINATION lib)
