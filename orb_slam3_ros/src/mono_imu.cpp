@@ -48,6 +48,8 @@ class MonoImuNode final : public rclcpp::Node
         "world");
     bool ignore_imu_header_ = declare_parameter<bool>("ignore_imu_header",
         false);
+    double image_time_offset_sec_ = declare_parameter<double>("image_time_offset_sec",
+        0.0);
     bool enable_slam_ = declare_parameter<bool>("enable_slam", true);
     rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
 
@@ -132,7 +134,7 @@ public:
                 imu_queue_.push_back(msg);
                 imu_timestamps_.push_back(imu_s);
 
-                if (image_ != nullptr && imu_s >= seconds(image_->header.stamp)) {
+                if (image_ != nullptr && imu_s >= seconds(image_->header.stamp) + image_time_offset_sec_) {
                     condition_.notify_one();
                 }
             });
@@ -144,7 +146,8 @@ public:
 
         slam_thread_ = std::thread{&MonoImuNode::slam_thread_loop, this};
 
-        RCLCPP_INFO(get_logger(), "ORB_SLAM3 mono_imu node ready (enable_slam=%s)", enable_slam_ ? "true" : "false");
+        RCLCPP_INFO(get_logger(), "ORB_SLAM3 mono_imu node ready (enable_slam=%s, image_time_offset_sec=%.3f)",
+            enable_slam_ ? "true" : "false", image_time_offset_sec_);
     }
 
     ~MonoImuNode() override
@@ -200,6 +203,19 @@ public:
                         }
                     }
                 }
+            } else if (param.get_name() == "image_time_offset_sec") {
+                if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE) {
+                    result.successful = false;
+                    result.reason = "image_time_offset_sec must be a double";
+                    return result;
+                }
+                const double new_val = param.as_double();
+                std::lock_guard lock(mutex_);
+                if (new_val != image_time_offset_sec_) {
+                    RCLCPP_INFO(get_logger(), "image_time_offset_sec changed from %.4f to %.4f",
+                        image_time_offset_sec_, new_val);
+                    image_time_offset_sec_ = new_val;
+                }
             }
         }
         return result;
@@ -229,12 +245,14 @@ public:
                 break;
             }
 
-            // Wait briefly if the matching IMU sample at/after image timestamp is still in flight
-            if (imu_timestamps_.empty() || imu_timestamps_.back() < seconds(image_->header.stamp)) {
-                condition_.wait_for(lock, std::chrono::milliseconds(50), [this] {
-                    return stop_slam_ || !enable_slam_ || image_ == nullptr ||
-                        (!imu_timestamps_.empty() && imu_timestamps_.back() >= seconds(image_->header.stamp));
-                });
+            // Wait briefly if the matching IMU sample at/after adjusted image timestamp is still in flight
+            auto has_imu_up_to_image = [this] {
+                return stop_slam_ || !enable_slam_ || image_ == nullptr ||
+                    (!imu_timestamps_.empty() &&
+                        imu_timestamps_.back() >= seconds(image_->header.stamp) + image_time_offset_sec_);
+            };
+            if (!has_imu_up_to_image()) {
+                condition_.wait_for(lock, std::chrono::milliseconds(50), has_imu_up_to_image);
             }
 
             if (stop_slam_) {
@@ -248,9 +266,26 @@ public:
             auto image_msg = image_;
             image_ = nullptr;
 
-            const auto image_stamp = image_msg->header.stamp;
-            const auto image_s = seconds(image_stamp);
+            const double offset_sec = image_time_offset_sec_;
+            const auto raw_image_stamp = image_msg->header.stamp;
+            const auto offset_ns = rclcpp::Duration::from_seconds(offset_sec).nanoseconds();
+            const auto corrected_ns = rclcpp::Time(raw_image_stamp).nanoseconds() + offset_ns;
+            if (corrected_ns <= 0) {
+                lock.unlock();
+                RCLCPP_WARN(get_logger(), "Adjusted image timestamp is non-positive, drop image");
+                continue;
+            }
+            const builtin_interfaces::msg::Time image_stamp = rclcpp::Time(corrected_ns);
+            const double image_s = seconds(image_stamp);
             const auto gen = generation_;
+
+            if (prev_image_timestamp_ > 0.0 && image_s <= prev_image_timestamp_) {
+                lock.unlock();
+                RCLCPP_WARN(get_logger(),
+                    "Non-monotonic adjusted image timestamp (%.6f <= %.6f), drop image",
+                    image_s, prev_image_timestamp_);
+                continue;
+            }
 
             cv_bridge::CvImageConstPtr cv_ptr;
             try {
@@ -315,8 +350,6 @@ public:
             const auto map_changed = slam_.MapChanged();
             const auto imu_initialized = slam_.GetTimeFromIMUInit() > 0.0;
             const auto tracked_points = slam_.GetTrackedMapPoints();
-            const auto map_points = slam_.GetCurrentMapPoints();
-            const auto annotated_frame = slam_.DrawFrame();
 
             {
                 std::lock_guard state_lock(mutex_);
@@ -368,11 +401,19 @@ public:
             cam_pub_->publish(pose_msg);
 
             // Publish the entire map for rviz
-            map_pub_->publish(to_msg(image_stamp, world_frame_id_, map_points));
+            if (map_pub_->get_subscription_count() > 0) {
+                const auto map_points = slam_.GetCurrentMapPoints();
+                map_pub_->publish(to_msg(image_stamp, world_frame_id_, map_points));
+            }
 
             // Publish the annotated image
-            auto annotated_image_msg = cv_bridge::CvImage(image_msg->header, "bgr8", annotated_frame).toImageMsg();
-            image_pub_->publish(*annotated_image_msg);
+            if (image_pub_->get_subscription_count() > 0) {
+                const auto annotated_frame = slam_.DrawFrame();
+                auto annotated_header = image_msg->header;
+                annotated_header.stamp = image_stamp;
+                auto annotated_image_msg = cv_bridge::CvImage(annotated_header, "bgr8", annotated_frame).toImageMsg();
+                image_pub_->publish(*annotated_image_msg);
+            }
         }
 
         RCLCPP_INFO(this->get_logger(), "End SLAM thread");
